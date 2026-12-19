@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RANK_DEVICE_OPTIONS } from "@/shared/rank-tracking-options";
 
 // A widget is a tool's structured result drawn by the shared widget bundle
 // (src/client/widgets). Each host hands it snapshots of a tool call: MCP Apps
@@ -56,6 +57,7 @@ export const searchConsoleSchema = z.looseObject({
   connectUrl: z.string().optional(),
   setupDocsUrl: z.string().optional(),
   siteUrl: z.string().optional(),
+  scope: z.string().optional(),
   startDate: z.string().optional(),
   endDate: z.string().optional(),
   dimensions: z.array(z.string()).optional(),
@@ -67,7 +69,7 @@ export const searchConsoleSchema = z.looseObject({
         clicks: z.number(),
         impressions: z.number(),
         ctr: z.number(),
-        // Google omits position for discover and googleNews searches.
+        // Google omits position for discover, googleNews, and scope "generativeAi".
         position: z.number().optional(),
       }),
     )
@@ -81,12 +83,8 @@ export type SearchConsoleData = z.infer<typeof searchConsoleSchema>;
 
 export const serpItemSchema = z.looseObject({
   type: z.string().nullish(),
-  // The organic row's place in the merged list, not a Google position.
-  rank: z.number().nullable(),
-  // The best organic position any read gave this site.
-  bestPosition: z.number().nullable(),
-  // How many of the merged reads showed this row.
-  seenIn: z.number(),
+  // Google's organic position; null on SERP features.
+  position: z.number().nullable(),
   title: z.string().nullable(),
   url: z.string().nullable(),
   domain: z.string().nullable(),
@@ -134,7 +132,7 @@ const rankTrackerDeviceSchema = z.looseObject({
 const rankTrackerConfigSchema = z.looseObject({
   id: z.string(),
   domain: z.string(),
-  devices: z.enum(["both", "desktop", "mobile"]),
+  devices: z.enum(RANK_DEVICE_OPTIONS),
   locationName: z.string().nullable(),
   lastCheckedAt: z.string().nullable().optional(),
 });

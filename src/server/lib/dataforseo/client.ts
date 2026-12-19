@@ -1,3 +1,4 @@
+import { timeSearch } from "@/server/lib/searchTiming";
 import type { CreditFeature } from "@/shared/billing-credit-features";
 import { creditsForProviderUsd } from "@/shared/billing";
 import {
@@ -43,18 +44,18 @@ import {
 } from "@/server/lib/dataforseo/google-ads";
 import {
   fetchLocalSerp,
+  postGoogleJobsTask,
+  postLocalRankCheckTasks,
   postLocalSerpTasks,
-  postSerpReadTasks,
-  type SerpReadsQuery,
+  postSerpTask,
+  type SerpTaskQuery,
   postRankCheckTasks,
 } from "@/server/lib/dataforseo/serp";
 import { fetchLighthouseResult } from "@/server/lib/dataforseo/lighthouse";
+import { resolveGotoUrls } from "@/server/lib/dataforseo/appendix";
 import {
-  fetchLlmAggregatedMetrics,
-  fetchLlmCrossAggregatedMetrics,
   fetchLlmMentionsSearch,
   fetchLlmResponse,
-  fetchLlmTopPages,
 } from "@/server/lib/dataforseo/ai";
 import { fetchAiTrackingLiveAnswer } from "@/server/lib/dataforseo/ai-tracking";
 import {
@@ -219,19 +220,27 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
       ),
     },
     serp: {
-      // Posts each query's reads; one credit hold covers the batch, and each
+      // Posts each query's search; one credit hold covers the batch, and each
       // query is placed and refused as its own hold would be (see
       // meterDataforseoCalls). DataForSEO bills task_post, collection is free.
       // Resolves per query, in order.
-      readsTaskPostBatch: (inputs: SerpReadsQuery[]) =>
+      taskPostBatch: (inputs: SerpTaskQuery[]) =>
         meterDataforseoCalls(
           customer,
-          inputs.map((input) => () => postSerpReadTasks(input)),
+          inputs.map((input) => () => postSerpTask(input)),
           inputs.map((input) =>
-            creditsForProviderUsd(dataforseoPricing.serp.readsTaskPost(input)),
+            creditsForProviderUsd(dataforseoPricing.serp.taskPost(input)),
           ),
           "keyword_research",
         ),
+      // Posts one Google Jobs search; DataForSEO bills task_post, collection
+      // is free.
+      googleJobsTaskPost: meter(
+        customer,
+        postGoogleJobsTask,
+        dataforseoPricing.serp.googleJobsTaskPost,
+        "keyword_research",
+      ),
       // Posts up to 100 queued rank check tasks; one metered charge covers the
       // whole batch (DataForSEO bills task_post at post time, collection is
       // free).
@@ -239,6 +248,14 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         postRankCheckTasks,
         dataforseoPricing.serp.rankCheckTaskPost,
+        "rank_tracking",
+      ),
+      // Replaces a rank check's google.com/goto result URLs with the pages
+      // they lead to; billed per request of up to 100 URLs.
+      gotoUrls: meter(
+        customer,
+        resolveGotoUrls,
+        dataforseoPricing.serp.gotoUrls,
         "rank_tracking",
       ),
       local: meter(
@@ -264,6 +281,14 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         postLocalSerpTasks,
         dataforseoPricing.serp.localTaskPost,
+        "local_seo",
+      ),
+      // Standard-queue Maps tasks for scheduled local rank checks (up to 100
+      // per batch; billed at task_post, collection is free).
+      localRankCheckTaskPost: meter(
+        customer,
+        postLocalRankCheckTasks,
+        dataforseoPricing.serp.localRankCheckTaskPost,
         "local_seo",
       ),
     },
@@ -297,24 +322,6 @@ export function createDataforseoClient(customer: BillingCustomerContext) {
         customer,
         fetchLlmMentionsSearch,
         dataforseoPricing.aiSearch.mentionsSearch,
-        "ai_citations",
-      ),
-      aggregatedMetrics: meter(
-        customer,
-        fetchLlmAggregatedMetrics,
-        dataforseoPricing.aiSearch.aggregatedMetrics,
-        "ai_citations",
-      ),
-      topPages: meter(
-        customer,
-        fetchLlmTopPages,
-        dataforseoPricing.aiSearch.topPages,
-        "ai_citations",
-      ),
-      crossAggregatedMetrics: meter(
-        customer,
-        fetchLlmCrossAggregatedMetrics,
-        dataforseoPricing.aiSearch.crossAggregatedMetrics,
         "ai_citations",
       ),
       llmResponse: meter(
@@ -384,13 +391,19 @@ async function meterDataforseoCalls<T>(
     );
   }
 
-  const billingCustomer = await getOrCreateOrganizationCustomer(customer);
-  const { holds, refusedCalls } = await reserveUsageCredits({
-    customer,
-    customerId: billingCustomer.id,
-    callCredits,
+  const { holds, refusedCalls } = await timeSearch(
+    "credits",
     creditFeature,
-  });
+    async () => {
+      const billingCustomer = await getOrCreateOrganizationCustomer(customer);
+      return reserveUsageCredits({
+        customer,
+        customerId: billingCustomer.id,
+        callCredits,
+        creditFeature,
+      });
+    },
+  );
 
   const billed: Array<DataforseoApiCallCost | null> = executes.map(() => null);
   return settleAfterCalls(
@@ -426,8 +439,8 @@ async function meterDataforseoCalls<T>(
         }
       }),
     ),
-    // Both holds of a split batch at once, so two finalizes that each retry
-    // after a timeout still fit the time a Worker gets after its response.
+    // Both holds of a split batch at once, so their finalizes share the time
+    // a Worker gets after its response.
     async () => {
       await Promise.all(
         holds.map((hold) =>
